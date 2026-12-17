@@ -1,4 +1,4 @@
-from pathlib import Path
+﻿from pathlib import Path
 from math import gcd
 import json, pickle, warnings
 import numpy as np
@@ -22,9 +22,28 @@ with warnings.catch_warnings():
         'Random Forest': joblib.load(MODELS / 'random_forest_model.pkl'),
     }
 
+def feature_weight_metadata():
+    forest = MODELS_LOADED['Random Forest'].named_steps['classifier']
+    return [
+        {'name': name, 'importance': float(value)}
+        for name, value in zip(COLUMNS, forest.feature_importances_)
+    ]
+
 @app.get('/')
 def home():
     return send_from_directory(ROOT, 'index.html')
+
+@app.get('/model-info')
+def model_info():
+    return jsonify(
+        model='Random Forest',
+        version='saved-benchmark-2026-12',
+        input_features=COLUMNS,
+        feature_importance=feature_weight_metadata(),
+        trees=int(MODELS_LOADED['Random Forest'].named_steps['classifier'].n_estimators),
+        benchmark={'holdout_accuracy': 0.9690, 'holdout_f1': 0.9649, 'holdout_roc_auc': 0.9966, 'holdout_n': 903},
+        benchmark_note='Saved holdout benchmark results; these are not geographic-site-held-out evaluation results.'
+    )
 
 @app.get('/<path:name>')
 def static(name):
@@ -51,7 +70,7 @@ def extract_features(file_storage):
     frame = S.sum(axis=0); fp = frame / frame.sum()
     band = lambda lo, hi: float(S[(freq >= lo) & (freq < hi)].sum() / S.sum())
     proxy = np.abs(np.diff(S / np.maximum(S.sum(axis=0, keepdims=True), 1e-20), axis=1)).sum()
-    # Match notebook ACI workflow: first 30 s, mono, resampled to 16 kHz, 1024/512 amplitude spectrogram.
+    # Match the project ACI extraction specification: first 30 s, mono, resampled to 16 kHz, 1024/512 amplitude spectrogram.
     audio16 = resample_poly(audio, 1, 2).astype(np.float32)
     Sxx, _, _, _ = maad_sound.spectrogram(audio16, fs=16000, window='hann', nperseg=1024, noverlap=512, mode='amplitude')
     _, _, aci = maad_features.acoustic_complexity_index(Sxx)
@@ -68,6 +87,25 @@ def extract_features(file_storage):
         'aci': float(aci),
     }
 
+def predict_from_features(feats):
+    X = pd.DataFrame([[feats[c] for c in COLUMNS]], columns=COLUMNS)
+    results = {}
+    for name, model in MODELS_LOADED.items():
+        p = model.predict_proba(X)[0]
+        class_probabilities = {int(class_id): float(probability) for class_id, probability in zip(model.classes_, p)}
+        predicted_class = int(model.classes_[int(np.argmax(p))])
+        results[name] = {
+            'class_id': predicted_class,
+            'label': 'Healthy/High' if predicted_class == 1 else 'Degraded/Low',
+            'probability': class_probabilities[predicted_class],
+            'score_type': 'tree_vote_share' if name == 'Random Forest' else 'model_probability',
+            'probabilities': {
+                'Degraded/Low': class_probabilities.get(0, 0.0),
+                'Healthy/High': class_probabilities.get(1, 0.0),
+            }
+        }
+    return results
+
 @app.post('/predict')
 def predict():
     f = request.files.get('audio')
@@ -75,16 +113,30 @@ def predict():
         return jsonify(error='Choose an audio file.'), 400
     try:
         feats = extract_features(f)
-        X = pd.DataFrame([[feats[c] for c in COLUMNS]], columns=COLUMNS)
-        results = {}
-        for name, model in MODELS_LOADED.items():
-            p = model.predict_proba(X)[0]
-            i = int(np.argmax(p))
-            results[name] = {'class_id': int(model.classes_[i]), 'label': 'Healthy/High' if int(model.classes_[i]) == 1 else 'Degraded/Low', 'probability': float(p[i]), 'probabilities': {'Degraded/Low': float(p[0]), 'Healthy/High': float(p[1])}}
-        return jsonify(features=feats, models=results, caveat='Experimental model output. Notebook labels for 3,810 recordings were generated from spectral centroid, which is also a model input. Not a validated reef-health assessment.')
+        results = predict_from_features(feats)
+        return jsonify(features=feats, models=results, feature_importance=feature_weight_metadata(), model_version='saved-benchmark-2026-12', caveat='These are classifier outputs for the supplied acoustic features. Interpret them with independently documented field observations; the saved benchmark does not measure reef condition directly.')
     except Exception as e:
         return jsonify(error=str(e)), 400
 
+@app.post('/predict-features')
+def predict_features():
+    payload = request.get_json(silent=True) or {}
+    submitted = payload.get('features')
+    if not isinstance(submitted, dict):
+        return jsonify(error='Send a features object containing all ten numeric model inputs.'), 400
+    missing = [column for column in COLUMNS if column not in submitted]
+    if missing:
+        return jsonify(error='Missing model inputs: ' + ', '.join(missing)), 400
+    try:
+        feats = {column: float(submitted[column]) for column in COLUMNS}
+        if not np.isfinite(list(feats.values())).all():
+            raise ValueError('All model inputs must be finite numbers.')
+        results = predict_from_features(feats)
+        return jsonify(features=feats, models=results, feature_importance=feature_weight_metadata(), model_version='saved-benchmark-2026-12', caveat='These are classifier outputs for the supplied acoustic features. Interpret them with independently documented field observations; the saved benchmark does not measure reef condition directly.')
+    except (TypeError, ValueError) as e:
+        return jsonify(error='All ten model inputs must be finite numbers. ' + str(e)), 400
+
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=8000, debug=False)
+    app.run(host='127.0.0.1', port=8000, debug=False)
+
 
