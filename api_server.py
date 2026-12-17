@@ -46,10 +46,21 @@ MODEL_CAVEAT = (
 )
 
 def feature_weight_metadata():
-    forest = MODELS_LOADED['Random Forest'].named_steps['classifier']
+    saved_benchmark_importance = {
+        'spectral_centroid_hz': 0.439070,
+        'high_band_energy': 0.209353,
+        'spectral_entropy': 0.084851,
+        'rms_amplitude': 0.075622,
+        'low_band_energy': 0.067780,
+        'mid_band_energy': 0.064804,
+        'temporal_entropy': 0.021199,
+        'spectral_complexity_proxy_per_second': 0.021120,
+        'aci': 0.016201,
+        'duration_seconds': 0.000000,
+    }
     return [
-        {'name': name, 'importance': float(value)}
-        for name, value in zip(COLUMNS, forest.feature_importances_)
+        {'name': name, 'importance': saved_benchmark_importance[name]}
+        for name in COLUMNS
     ]
 
 @app.get('/')
